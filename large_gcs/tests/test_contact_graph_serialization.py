@@ -1,4 +1,52 @@
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
 import numpy as np
+
+os.environ.setdefault("PROJECT_ROOT", str(Path(__file__).resolve().parents[2]))
+
+
+class _NoOpPlotObject:
+    """Minimal optional-visualization stub for serialization-only tests."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def __getattr__(self, name):
+        return self
+
+    def __iter__(self):
+        return iter(())
+
+
+_pyplot = _NoOpPlotObject()
+sys.modules.setdefault(
+    "matplotlib",
+    SimpleNamespace(
+        pyplot=_pyplot,
+        patches=_NoOpPlotObject(),
+        cm=_NoOpPlotObject(),
+        animation=_NoOpPlotObject(),
+    ),
+)
+sys.modules.setdefault("matplotlib.pyplot", _pyplot)
+sys.modules.setdefault("matplotlib.patches", _NoOpPlotObject())
+sys.modules.setdefault("matplotlib.cm", _NoOpPlotObject())
+sys.modules.setdefault("matplotlib.animation", _NoOpPlotObject())
+_graph_objects = SimpleNamespace(
+    Figure=_NoOpPlotObject,
+    Scatter=_NoOpPlotObject,
+    Scatter3d=_NoOpPlotObject,
+    Mesh3d=_NoOpPlotObject,
+)
+sys.modules.setdefault("plotly", SimpleNamespace(graph_objects=_graph_objects))
+sys.modules.setdefault("plotly.graph_objects", _graph_objects)
+sys.modules.setdefault("tqdm", SimpleNamespace(tqdm=lambda items, *args, **kwargs: items))
 
 from large_gcs.contact.contact_location import ContactLocationFace
 from large_gcs.contact.contact_pair_mode import NoContactPairMode
@@ -49,3 +97,19 @@ def test_load_cg_simple_1_1():
             graph_file,
             should_use_l1_norm_vertex_cost=True,
         )
+
+
+def test_load_cg_trichal4_skips_stale_no_contact_mode():
+    graph_file = ContactGraphGeneratorParams.graph_file_path_from_name("cg_trichal4")
+    cg = ContactGraph.load_from_file(
+        graph_file,
+        should_use_l1_norm_vertex_cost=False,
+    )
+
+    stale_mode_id = "NC|obs0_f1-rob0_f2"
+    assert stale_mode_id not in cg._contact_pair_modes
+    assert cg.source_name in cg.vertices
+    assert cg.target_name in cg.vertices
+    for vertex in cg.vertices.values():
+        contact_pair_modes = getattr(vertex.convex_set, "contact_pair_modes", [])
+        assert stale_mode_id not in [mode.id for mode in contact_pair_modes]

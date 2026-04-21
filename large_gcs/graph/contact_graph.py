@@ -11,9 +11,11 @@ import numpy as np
 from pydrake.all import Constraint, Cost, Expression, eq
 from tqdm import tqdm
 
+from large_gcs.contact.contact_location import ContactLocation, ContactLocationFace
 from large_gcs.contact.contact_pair_mode import (
     ContactPairMode,
     InContactPairMode,
+    NoContactPairMode,
     generate_contact_pair_modes,
 )
 from large_gcs.contact.contact_regions_set import ContactRegionParams, ContactRegionsSet
@@ -33,6 +35,48 @@ from large_gcs.visualize.visualize_trajectory import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _saved_contact_pair_mode_id(
+    mode_type: type[ContactPairMode],
+    body_a: RigidBody,
+    contact_location_a: ContactLocation,
+    body_b: RigidBody,
+    contact_location_b: ContactLocation,
+) -> str:
+    """Return the mode id without constructing a possibly stale saved mode."""
+
+    if mode_type is NoContactPairMode:
+        compact_class_name = "NC"
+    elif mode_type is InContactPairMode:
+        compact_class_name = "IC"
+    else:
+        mode = mode_type(body_a, body_b, contact_location_a, contact_location_b)
+        compact_class_name = mode.compact_class_name
+    return (
+        f"{compact_class_name}|{body_a.name}_{contact_location_a.compact_name}-"
+        f"{body_b.name}_{contact_location_b.compact_name}"
+    )
+
+
+def _is_stale_face_face_contact_mode(
+    mode_type: type[ContactPairMode],
+    body_a: RigidBody,
+    contact_location_a: ContactLocation,
+    body_b: RigidBody,
+    contact_location_b: ContactLocation,
+) -> bool:
+    """Detect serialized face-face modes that current geometry rejects."""
+
+    if mode_type not in (NoContactPairMode, InContactPairMode):
+        return False
+    if not isinstance(contact_location_a, ContactLocationFace):
+        return False
+    if not isinstance(contact_location_b, ContactLocationFace):
+        return False
+    return not np.allclose(
+        contact_location_a.unit_normal, -contact_location_b.unit_normal
+    )
 
 
 @dataclass
@@ -757,16 +801,57 @@ class ContactGraph(Graph):
         robs = [RigidBody.from_params(params) for params in data["robs_params"]]
         all_bodies = {body.name: body for body in obs + objs + robs}
         contact_pair_modes = {}
+        skipped_mode_ids = set()
         for params in data["contact_pair_mode_params"]:
             body_a = all_bodies[params.body_a_name]
             body_b = all_bodies[params.body_b_name]
+            contact_location_a = params.contact_location_a_type(
+                body_a, params.contact_location_a_index
+            )
+            contact_location_b = params.contact_location_b_type(
+                body_b, params.contact_location_b_index
+            )
+            if _is_stale_face_face_contact_mode(
+                params.type,
+                body_a,
+                contact_location_a,
+                body_b,
+                contact_location_b,
+            ):
+                mode_id = _saved_contact_pair_mode_id(
+                    params.type,
+                    body_a,
+                    contact_location_a,
+                    body_b,
+                    contact_location_b,
+                )
+                skipped_mode_ids.add(mode_id)
+                logger.warning(
+                    "Skipping stale serialized contact mode %s from %s",
+                    mode_id,
+                    path,
+                )
+                continue
             mode = params.type(
                 body_a,
                 body_b,
-                params.contact_location_a_type(body_a, params.contact_location_a_index),
-                params.contact_location_b_type(body_b, params.contact_location_b_index),
+                contact_location_a,
+                contact_location_b,
             )
             contact_pair_modes[mode.id] = mode
+        contact_set_mode_ids = data["contact_set_mode_ids"]
+        if skipped_mode_ids:
+            contact_set_mode_ids = [
+                set_id
+                for set_id in contact_set_mode_ids
+                if not skipped_mode_ids.intersection(set_id)
+            ]
+            logger.warning(
+                "Dropped %d stale contact modes and kept %d contact sets from %s",
+                len(skipped_mode_ids),
+                len(contact_set_mode_ids),
+                path,
+            )
         if vertex_inclusion is None:
             vertex_inclusion = data["vertex_inclusion"]
         if vertex_exclusion is None:
@@ -789,7 +874,7 @@ class ContactGraph(Graph):
             vertex_exclusion=vertex_exclusion,
             vertex_inclusion=vertex_inclusion,
             contact_pair_modes=contact_pair_modes,
-            contact_set_mode_ids=data["contact_set_mode_ids"],
+            contact_set_mode_ids=contact_set_mode_ids,
             edge_keys=data["edge_keys"],
             should_use_l1_norm_vertex_cost=should_use_l1_norm_vertex_cost,
         )
